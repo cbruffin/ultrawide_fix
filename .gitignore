@@ -1,0 +1,57 @@
+# Visual Studio / MSBuild
+bin/
+obj/
+out/
+build/
+.vs/
+*.user
+*.suo
+*.userprefs
+*.opensdf
+*.sdf
+*.VC.db
+*.VC.opendb
+*.tlog
+*.ipch
+*.aps
+*.idb
+*.pch
+ipch/
+
+# Build artifacts
+*.exe
+*.lib
+*.exp
+*.pdb
+*.ilk
+*.dll
+*.obj
+
+# Python (per global rules)
+*.pyc
+__pycache__/
+
+# Claude Code session state (local-only)
+.claude/
+
+# Local development notes (kept out of the public repo)
+PROGRESS.md
+gw2-pillarbox-build-plan.md
+48px-gap-research.md
+
+# Misc
+Thumbs.db
+.DS_Store
+
+# Addon log files (created at runtime next to the DLL)
+*.log
+addon.log
+gw2-ultrawide-fix.log
+
+# Local screenshots used during development
+screenshots/
+
+# Diagnostic test artifacts (keep source + build script, drop the binary)
+diagnostics/gap_test.exe
+diagnostics/gap_test_results.txt
+diagnostics/gap_test.obj
