@@ -1,6 +1,7 @@
 #include <windows.h>
 
 #include <array>
+#include <cmath>
 #include <cstdio>
 
 #include "imgui/imgui.h"
@@ -52,7 +53,6 @@ size_t      gTransitionHead  = 0;       // next slot to write
 GameState   gLastState       = GameState::Unknown;
 bool        gShowDebugWindow = false;
 bool        gFixEnabled      = true;  // master toggle for the window-resize fix
-bool        gHasSeenLiveTick = false; // gate: only auto-apply once MumbleLink has actually been live
 bool        gReinforcePending = false; // deferred ReinforceManagedStyle -- runs next frame
 unsigned long long gManagedAtFrame = 0; // frame# when EnsureManaged last succeeded (0 = never)
 
@@ -147,6 +147,52 @@ void DrawDebugWindow()
         ImGui::Text("InstanceID:    %u", ctx.InstanceID);
         ImGui::Text("BuildID:       %u", ctx.BuildID);
         ImGui::Text("ProcessID:     %u", ctx.ProcessID);
+        ImGui::Text("Compass:       %ux%u  scale=%.2f  center=(%.0f,%.0f)",
+                    ctx.Compass.Width, ctx.Compass.Height,
+                    ctx.Compass.Scale,
+                    ctx.Compass.Center.X, ctx.Compass.Center.Y);
+
+        // ServerAddress: 28 bytes holding sockaddr_in / sockaddr_in6.
+        // Hypothesis: zero at real char-select (you're on the gateway, not
+        // any map server), non-zero during loading screens (still on some
+        // map server). If true, this is our discriminator.
+        {
+            const unsigned char* sa = ctx.ServerAddress;
+            bool allZero = true;
+            for (int i = 0; i < 28; ++i) { if (sa[i]) { allZero = false; break; } }
+            if (allZero)
+            {
+                ImGui::Text("ServerAddr:    (all zero)");
+            }
+            else
+            {
+                // Best-effort interpret as sockaddr_in: family@bytes 0-1,
+                // port@bytes 2-3 (big-endian), IPv4 @bytes 4-7.
+                unsigned short family = sa[0] | (sa[1] << 8);
+                unsigned short port   = (sa[2] << 8) | sa[3];
+                ImGui::Text("ServerAddr:    fam=%u port=%u  ip=%u.%u.%u.%u  raw[0..11]=%02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x",
+                            family, port,
+                            sa[4], sa[5], sa[6], sa[7],
+                            sa[0], sa[1], sa[2], sa[3],
+                            sa[4], sa[5], sa[6], sa[7],
+                            sa[8], sa[9], sa[10], sa[11]);
+            }
+        }
+
+        // Description[2048]: rarely-used MumbleLink slot. GW2 may or may
+        // not write here; show first ~80 ASCII-ish chars.
+        {
+            char descPreview[88] = {0};
+            size_t len = 0;
+            for (size_t i = 0; i < 80 && gMumble->Description[i] && len < 86; ++i)
+            {
+                wchar_t wc = gMumble->Description[i];
+                descPreview[len++] = (wc >= 0x20 && wc < 0x80)
+                                      ? static_cast<char>(wc) : '?';
+            }
+            ImGui::Text("Description:   %s", len ? descPreview : "(empty)");
+        }
+
         ImGui::Separator();
 
         ImGui::Text("State:         %s", StateName(gLastState));
@@ -161,13 +207,41 @@ void DrawDebugWindow()
         ImGui::Text("Fix active:    %s",
                     ultrawide_fix::IsFixActive() ? "YES (16:9 centered)" : "no");
         ImGui::Checkbox("Auto fix enabled", &gFixEnabled);
+
+        // TEST: WM_SIZE suppression. Determines whether GW2's UI reset
+        // is event-driven (responds to WM_SIZE) or poll-driven (reads
+        // swap chain dimensions every frame). Procedure:
+        //   1. Uncheck "Auto fix enabled" first.
+        //   2. Resize minimap to a clearly non-default size.
+        //   3. Check this box.
+        //   4. Click "Apply 16:9 now", then "Restore to monitor-fill".
+        //   5. UNCHECK this box (let GW2 see future WM_SIZE normally).
+        //   6. Look at minimap.
+        // If minimap survived -> event-driven (suppression viable).
+        // If minimap reset    -> poll-driven (suppression dead end).
+        bool suppress = ultrawide_fix::GetSuppressWmSize();
+        if (ImGui::Checkbox("Suppress WM_SIZE (test)", &suppress))
+        {
+            ultrawide_fix::SetSuppressWmSize(suppress);
+        }
+
         ImGui::Spacing();
 
         const ImVec2 btnSize(220, 0);
         if (ImGui::Button("Manage now", btnSize))
         {
-            ultrawide_fix::EnsureManaged(gApi ? gApi->SwapChain : nullptr,
-                                         gMumble ? gMumble->Context.ProcessID : 0);
+            // Mirror the auto-manage path's bookkeeping: setting
+            // gManagedAtFrame here is what gates the first 16:9 apply
+            // through the 30-frame settle window (kFirstFixSettleFrames).
+            // Without it, clicking the button at char-select and
+            // immediately satisfying needsFix would re-trigger the
+            // first-charselect-squish bug we documented as fixed.
+            if (ultrawide_fix::EnsureManaged(gApi ? gApi->SwapChain : nullptr,
+                                             gMumble ? gMumble->Context.ProcessID : 0))
+            {
+                gReinforcePending = true;
+                gManagedAtFrame   = gFrameCount;
+            }
         }
         if (ImGui::Button("Re-strip border", btnSize))
         {
@@ -189,6 +263,11 @@ void DrawDebugWindow()
         }
         ImGui::Spacing();
 
+#if 0   // Dead at this phase: monitor-size-sources + manual resize buttons
+        // (48px-gap research, resolved 2026-04-27); mouse / WantCapture
+        // probe (button-not-reacting debug, resolved); full window
+        // diagnostics dump and height-clamp subclass patch counters
+        // ("Try #2" exploration, done). Re-enable if you need any of it.
         ImGui::TextUnformatted("--- Monitor size sources (compare to find true display height) ---");
         ultrawide_fix::MonitorSizes sizes{};
         ultrawide_fix::QueryMonitorSizes(gApi ? gApi->SwapChain : nullptr,
@@ -321,6 +400,7 @@ void DrawDebugWindow()
                     diag.subclassLastPreCy, diag.subclassLastPostCy,
                     diag.subclassLastPatchAgeMs);
         ImGui::Separator();
+#endif
 
         ImGui::Text("Transitions (last %zu of %zu total):",
                     (gTransitionCount < kTransitionRingSize ? gTransitionCount
@@ -375,7 +455,6 @@ void SampleTickRate()
     {
         gLastTickChangeMs = nowMs;
         gPrevUITick       = tick;
-        if (tick > 0) gHasSeenLiveTick = true;
     }
 
     const ULONGLONG elapsed = nowMs - gSampleStartMs;
@@ -401,6 +480,7 @@ void OnRender()
     // tends to wedge GW2.
     constexpr unsigned long long kManageGateFrames = 60;
     if (gFixEnabled && gApi && !ultrawide_fix::IsManaged() &&
+        !ultrawide_fix::IsShuttingDown() &&
         gFrameCount >= kManageGateFrames)
     {
         if (ultrawide_fix::EnsureManaged(gApi->SwapChain,
@@ -419,9 +499,16 @@ void OnRender()
     // runs in the FOLLOWING frame, never in the same frame as a resize.
     // Same-frame compounding hung GW2 on logout (downsize + z-order change
     // + style-strip-with-SWP_FRAMECHANGED in one go).
-    if (gReinforcePending && gFixEnabled && ultrawide_fix::IsManaged())
+    if (gReinforcePending)
     {
-        ultrawide_fix::ReinforceManagedStyle();
+        if (gFixEnabled && ultrawide_fix::IsManaged())
+        {
+            ultrawide_fix::ReinforceManagedStyle();
+        }
+        // Always clear the flag, even when the gate is closed. Otherwise
+        // a pending reinforce queued before the user toggled gFixEnabled
+        // off (or before we lost managed state) would sit forever and
+        // fire stale on the next re-enable / re-manage.
         gReinforcePending = false;
     }
 
@@ -442,11 +529,86 @@ void OnRender()
         const ULONGLONG msSinceTickChange =
             (gLastTickChangeMs > 0) ? (nowMs - gLastTickChangeMs) : 0ULL;
 
-        GameState now = ClassifyState(gMumble, msSinceTickChange);
+        GameState now = ClassifyState(gMumble, msSinceTickChange, gLastState);
 
         if (now != gLastState)
         {
             PushTransition(gLastState, now, gMumble->Context.MapID);
+
+            // FULL diagnostic dump on every state transition. Multiple lines
+            // for readability; grep on "Transition diag" to find blocks.
+            const Mumble::Context& dctx = gMumble->Context;
+            const float dx = gMumble->CameraPosition.X - gMumble->AvatarPosition.X;
+            const float dy = gMumble->CameraPosition.Y - gMumble->AvatarPosition.Y;
+            const float dz = gMumble->CameraPosition.Z - gMumble->AvatarPosition.Z;
+            const float distSq = dx*dx + dy*dy + dz*dz;
+
+            ultrawide_fix::Log(
+                "Transition diag: %s -> %s  dist=%.2f  msSinceTick=%llu  uiTick=%u  uiVersion=%u",
+                StateName(gLastState), StateName(now),
+                std::sqrt(distSq),
+                (unsigned long long)msSinceTickChange,
+                gMumble->UITick, gMumble->UIVersion);
+
+            ultrawide_fix::Log(
+                "  positions: avatar=(%.2f,%.2f,%.2f)  avatarFront=(%.2f,%.2f,%.2f)  avatarTop=(%.2f,%.2f,%.2f)",
+                gMumble->AvatarPosition.X, gMumble->AvatarPosition.Y, gMumble->AvatarPosition.Z,
+                gMumble->AvatarFront.X,    gMumble->AvatarFront.Y,    gMumble->AvatarFront.Z,
+                gMumble->AvatarTop.X,      gMumble->AvatarTop.Y,      gMumble->AvatarTop.Z);
+
+            ultrawide_fix::Log(
+                "  positions: camera=(%.2f,%.2f,%.2f)  cameraFront=(%.2f,%.2f,%.2f)  cameraTop=(%.2f,%.2f,%.2f)",
+                gMumble->CameraPosition.X, gMumble->CameraPosition.Y, gMumble->CameraPosition.Z,
+                gMumble->CameraFront.X,    gMumble->CameraFront.Y,    gMumble->CameraFront.Z,
+                gMumble->CameraTop.X,      gMumble->CameraTop.Y,      gMumble->CameraTop.Z);
+
+            ultrawide_fix::Log(
+                "  context:   mapId=%u  mapType=%u  shardId=%u  instanceId=%u  buildId=%u  pid=%u  mount=%u",
+                dctx.MapID,
+                static_cast<unsigned>(dctx.MapType),
+                dctx.ShardID, dctx.InstanceID, dctx.BuildID, dctx.ProcessID,
+                static_cast<unsigned>(dctx.MountIndex));
+
+            ultrawide_fix::Log(
+                "  flags:     mapOpen=%u  compassTR=%u  compassRot=%u  gameFocused=%u  competitive=%u  textboxFocus=%u  inCombat=%u",
+                dctx.IsMapOpen, dctx.IsCompassTopRight, dctx.IsCompassRotating,
+                dctx.IsGameFocused, dctx.IsCompetitive, dctx.IsTextboxFocused, dctx.IsInCombat);
+
+            ultrawide_fix::Log(
+                "  compass:   %ux%u  scale=%.3f  rot=%.3f  player=(%.1f,%.1f)  center=(%.1f,%.1f)",
+                dctx.Compass.Width, dctx.Compass.Height,
+                dctx.Compass.Scale, dctx.Compass.Rotation,
+                dctx.Compass.PlayerPosition.X, dctx.Compass.PlayerPosition.Y,
+                dctx.Compass.Center.X, dctx.Compass.Center.Y);
+
+            // ServerAddress: 28 bytes. First 8 are sockaddr_in (family,
+            // port, IPv4); rest typically zeros for IPv4. Dump as hex.
+            const unsigned char* sa = dctx.ServerAddress;
+            ultrawide_fix::Log(
+                "  serverAddr:%02x%02x %02x%02x %02x%02x%02x%02x  rest=%02x%02x%02x%02x%02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x",
+                sa[0], sa[1], sa[2], sa[3], sa[4], sa[5], sa[6], sa[7],
+                sa[8], sa[9], sa[10], sa[11], sa[12], sa[13], sa[14], sa[15],
+                sa[16], sa[17], sa[18], sa[19], sa[20], sa[21], sa[22], sa[23],
+                sa[24], sa[25], sa[26], sa[27]);
+
+            // Identity (JSON) and Description: ASCII-extract the first
+            // 100 chars of each so we can see what GW2 puts there.
+            char identityBuf[120] = {0};
+            for (size_t i = 0; i < 100 && gMumble->Identity[i]; ++i)
+            {
+                wchar_t wc = gMumble->Identity[i];
+                identityBuf[i] = (wc >= 0x20 && wc < 0x80) ? static_cast<char>(wc) : '?';
+            }
+            ultrawide_fix::Log("  identity:  %s", identityBuf[0] ? identityBuf : "(empty)");
+
+            char descBuf[120] = {0};
+            for (size_t i = 0; i < 100 && gMumble->Description[i]; ++i)
+            {
+                wchar_t wc = gMumble->Description[i];
+                descBuf[i] = (wc >= 0x20 && wc < 0x80) ? static_cast<char>(wc) : '?';
+            }
+            ultrawide_fix::Log("  desc:      %s", descBuf[0] ? descBuf : "(empty)");
+
             gLastState = now;
             // GW2 re-asserts WS_CAPTION on world-entry / world-exit. Strip
             // it once per transition (bounded calls, no tight loop).
@@ -457,7 +619,15 @@ void OnRender()
         // fix and we're managed but the fix isn't active, apply it. Edge-
         // triggered logic missed cases where manage succeeded AFTER the
         // initial Unknown -> CharacterSelect transition fired.
-        const bool needsFix = (now != GameState::Gameplay && now != GameState::Unknown);
+        // LoadingScreen is excluded: those are transient transitions
+        // (portal step / waypoint teleport / map change) where applying
+        // 16:9 would trigger GW2's UI-element clamp on the back-buffer
+        // resize -- specifically the minimap reset to default size that
+        // users complained about. Distinguished from real CharacterSelect
+        // by the camera-vs-avatar distance signal in ClassifyState.
+        const bool needsFix = (now != GameState::Gameplay &&
+                               now != GameState::Unknown &&
+                               now != GameState::LoadingScreen);
 
         // Settle delay: on first launch, EnsureManaged transitions the
         // window from GW2's startup size -> 5120x1440 monitor-fill. If we
@@ -566,9 +736,11 @@ void OnAddonUnload()
 {
     // Restore the original window state BEFORE we lose the API pointer,
     // so the user gets their bordered Windowed-mode window back if they
-    // disable the addon mid-session.
+    // disable the addon mid-session. Pass sync=true: Nexus may unmap
+    // this DLL immediately after Unload returns, and an async-posted
+    // SetWindowPos that fired post-unmap would call into freed code.
     ultrawide_fix::OverlayShutdown();
-    ultrawide_fix::ExitManaged();
+    ultrawide_fix::ExitManaged(/*sync=*/true);
 
     if (gApi)
     {
@@ -587,7 +759,7 @@ extern "C" __declspec(dllexport) AddonDefinition* GetAddonDef()
     gAddonDef.Signature   = kAddonSignature;
     gAddonDef.APIVersion  = NEXUS_API_VERSION;
     gAddonDef.Name        = "Ultrawide Fix";
-    gAddonDef.Version     = AddonVersion{ 1, 0, 0, 0 };
+    gAddonDef.Version     = AddonVersion{ 1, 1, 0, 0 };
     gAddonDef.Author      = "chris";
     gAddonDef.Description = "Borderless ultrawide for GW2: full-monitor in gameplay, centered 16:9 with black pillars at char-select / character creation / cutscenes (so heads aren't cropped). Hides taskbar and handles alt-tab. Requires -windowed launch flag.";
     gAddonDef.Load        = OnAddonLoad;

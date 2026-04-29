@@ -58,6 +58,34 @@ BOOL  sLastSetWindowPosOk  = FALSE;
 DWORD sLastSetWindowPosErr = 0;
 char  sLastSkipReason[96]  = {0};
 
+// TEST: when true, our subclass swallows WM_SIZE before GW2 sees it.
+// Used to determine whether GW2's UI reset (minimap clamp on resize) is
+// event-driven (responds to WM_SIZE) or poll-driven (reads swap chain
+// dimensions per frame). Visual rendering will look stretched while the
+// flag is on -- swap chain stays at the pre-resize size because GW2's
+// own ResizeBuffers call is gated by its WM_SIZE handler. That's expected
+// for the test.
+bool  sSuppressWmSize = false;
+
+// Set true once the WM_CLOSE handler has run ExitManaged on this session.
+// Without this, OnRender's auto-manage path saw !sManaged and would
+// re-strip + re-install the subclass DURING shutdown, racing GW2's quit
+// sequence and risking a poisoned save. One-way latch: stays true until
+// the addon DLL is unloaded with the process.
+bool  sShuttingDown = false;
+
+// Phase flag for the deferred-strip path. Pre-resize is now posted async
+// (SWP_ASYNCWINDOWPOS) and we return early; on the NEXT OnRender frame
+// EnsureManaged is re-entered with sPendingStrip set, jumps past the
+// prelude/pre-resize, and runs the synchronous style strip from a window
+// state where the prior async resize has already been pumped. Keeps the
+// strip's WM_STYLECHANGED dispatch off the same call stack as the
+// pre-resize -- which historically was the deadlock-prone combo.
+bool     sPendingStrip = false;
+RECT     sPendingMonitorRect = {0,0,0,0};   // captured in phase 1, used in phase 2
+unsigned sPhase2RetryCount   = 0;           // budget guard so we don't spin forever
+constexpr unsigned kPhase2MaxRetries = 30;  // ~0.5s at 60fps before we give up and reset
+
 struct EnumCtx
 {
     DWORD pid;
@@ -390,6 +418,51 @@ LRESULT CALLBACK Gw2WndProcHook(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         sActivationActive  = active;
         sActivationPending = true;
         // Fall through to chain so GW2 processes the message normally.
+    }
+
+    // TEST: WM_SIZE suppression. When the test flag is on, swallow the
+    // message before it reaches GW2's WndProc -- the goal is to determine
+    // whether GW2's UI reset (minimap clamp on resize) is event-driven
+    // by WM_SIZE or driven by something else (per-frame poll, etc).
+    // Rendering may look stretched while suppressing; that's expected.
+    if (msg == WM_SIZE && sSuppressWmSize)
+    {
+        Log("WM_SIZE suppressed (test mode) wParam=%llu lParam=0x%llx",
+            (unsigned long long)wp, (unsigned long long)lp);
+        return 0;
+    }
+
+    // QUIT-TIME PLACEMENT POISON-PILL GUARD.
+    //
+    // Anti-fixup (below) reverts every WPC GW2 proposes, but GW2's INTERNAL
+    // placement state still tracks what GW2 *proposed*, not what we
+    // overwrote. On clean exit, GW2 saves that internal (inflated) rect to
+    // Local.dat -- and the next launch starts from the inflated rect, where
+    // ANY SetWindowPos hangs the renderer. We can't influence GW2's
+    // internal tracking, but we CAN restore the original style + placement
+    // BEFORE GW2's quit-time save runs, so what GW2 saves is the original
+    // windowed rect.
+    //
+    // Capture sPrevWndProc before ExitManaged() clears it, then chain to
+    // the original WndProc directly so GW2 still gets WM_CLOSE.
+    if (msg == WM_CLOSE && sManaged)
+    {
+        Log("WM_CLOSE: restoring original style + placement before chain (avoid poisoned save)");
+        // LOAD-BEARING ORDER: capture sPrevWndProc into a local BEFORE
+        // calling ExitManaged. ExitManaged invokes RemoveGw2Subclass which
+        // nulls sPrevWndProc -- if we read it after, we'd chain through
+        // DefWindowProcW and GW2 would never see WM_CLOSE, leaving an
+        // orphaned process. Don't reorder these two lines.
+        WNDPROC origProc = sPrevWndProc;
+        ExitManaged(/*sync=*/true);
+        // Latch shutdown so OnRender's auto-manage path doesn't race GW2's
+        // quit sequence by re-stripping + re-installing the subclass on
+        // subsequent frames. One-way: stays set for the rest of this
+        // process's life.
+        sShuttingDown = true;
+        Log("WM_CLOSE: sShuttingDown latched");
+        return CallWindowProcW(origProc ? origProc : DefWindowProcW,
+                               hwnd, msg, wp, lp);
     }
 
     // STYLE RE-ASSERTION GUARD.
@@ -736,10 +809,129 @@ void ReinforceManagedStyle()
     }
 }
 
+// Phase 2 of the deferred-strip path. Runs the synchronous style-strip,
+// DWM tweaks, subclass install, manage-fill resize, and taskbar hide.
+// Called either inline (when no pre-resize was needed) or on the OnRender
+// frame AFTER an async pre-resize was posted.
+static bool FinishManageStripAndFill(HWND hwnd, const RECT& mr)
+{
+    LONG_PTR newStyle = (sOrigStyle & ~(WS_OVERLAPPEDWINDOW)) | WS_POPUP;
+    Log("EnsureManaged: step=SetWindowLongPtr(style) begin newStyle=0x%llx",
+        (unsigned long long)newStyle);
+    SetWindowLongPtrW(hwnd, GWL_STYLE, newStyle);
+    Log("EnsureManaged: step=SetWindowLongPtr(style) done");
+
+    Log("EnsureManaged: step=ApplyDwmTweaks begin");
+    ApplyDwmTweaks(hwnd);
+    Log("EnsureManaged: step=ApplyDwmTweaks done");
+
+    Log("EnsureManaged: stripped style 0x%llx -> 0x%llx, mr=%ld,%ld,%ld,%ld",
+        (unsigned long long)sOrigStyle, (unsigned long long)newStyle,
+        mr.left, mr.top, mr.right, mr.bottom);
+
+    // Install the height-clamp-defeat subclass BEFORE the first resize so
+    // the WM_WINDOWPOSCHANGING that resize generates flows through our
+    // post-patcher.
+    InstallGw2Subclass(hwnd);
+
+    Log("EnsureManaged: SetWindowPos manage-fill x=%ld y=%ld w=%ld h=%ld",
+        mr.left, mr.top, mr.right - mr.left, mr.bottom - mr.top);
+    sLastTargetRect = mr;
+    sLastTargetSet  = true;
+    Resize(hwnd,
+           mr.left, mr.top, mr.right - mr.left, mr.bottom - mr.top,
+           nullptr,
+           SWP_FRAMECHANGED);
+    {
+        RECT after{};
+        GetWindowRect(hwnd, &after);
+        Log("EnsureManaged: post-resize GetWindowRect = %ld,%ld,%ld,%ld (%ldx%ld)",
+            after.left, after.top, after.right, after.bottom,
+            after.right - after.left, after.bottom - after.top);
+    }
+
+    HideTaskbar();
+
+    sManaged = true;
+    sLastSkipReason[0] = 0;
+    return true;
+}
+
 bool EnsureManaged(void* swapChain, DWORD aPid)
 {
     if (sManaged) return true;
+
+    // Don't initiate (or continue) management once shutdown has been
+    // latched -- avoids racing GW2's quit sequence with a re-strip.
+    // Also clears any pending phase-2 work so the addon's static state
+    // is consistent for the rest of the process lifetime.
+    if (sShuttingDown)
+    {
+        if (sPendingStrip)
+        {
+            Log("EnsureManaged: shutdown latched; dropping pending strip");
+            sPendingStrip     = false;
+            sPhase2RetryCount = 0;
+        }
+        SetSkip("manage: shutdown latched");
+        return false;
+    }
+
     ScopedDpi dpi;
+
+    // PHASE 2: deferred-strip continuation. A previous EnsureManaged call
+    // posted an async pre-resize and bailed; by now (the next OnRender
+    // frame) the window thread has pumped that message. Run the
+    // synchronous strip from a known-good wide rect. Skips the prelude
+    // (already done) so we don't trash sOrigPlacement / sOrigStyle.
+    if (sPendingStrip)
+    {
+        HWND h = sGw2Hwnd;
+        if (!h || !IsWindow(h))
+        {
+            sPendingStrip     = false;
+            sPhase2RetryCount = 0;
+            SetSkip("manage: phase-2 HWND lost");
+            Log("EnsureManaged: phase-2 skip (HWND missing/invalid)");
+            return false;
+        }
+        // Verify the async pre-resize has actually been processed by the
+        // window thread before we strip. If something else (e.g. "Manage
+        // now" button) re-entered EnsureManaged in the same frame as
+        // phase 1, the queued WM_WINDOWPOSCHANGED hasn't pumped yet and
+        // the window is still narrow -- stripping now would hit the same
+        // sync-WM_STYLECHANGED-while-narrow deadlock that we're trying
+        // to avoid. Stay in phase 2 (don't clear the flag) and retry --
+        // up to a budget so we don't spin forever if something goes
+        // pathologically wrong.
+        RECT phase2cur{};
+        if (GetWindowRect(h, &phase2cur))
+        {
+            const LONG phase2curW = phase2cur.right - phase2cur.left;
+            const LONG phase2monW =
+                sPendingMonitorRect.right - sPendingMonitorRect.left;
+            if (phase2curW < (phase2monW * 4 / 5))
+            {
+                if (++sPhase2RetryCount > kPhase2MaxRetries)
+                {
+                    Log("EnsureManaged: phase 2 retry budget exhausted (%u retries) -- aborting deferred manage, will re-enter phase 1",
+                        sPhase2RetryCount);
+                    sPendingStrip      = false;
+                    sPhase2RetryCount  = 0;
+                    SetSkip("manage: phase-2 retry exhausted (resize never landed)");
+                    return false;
+                }
+                Log("EnsureManaged: phase 2 retry %u/%u -- async pre-resize not yet landed (curW=%ld monW=%ld)",
+                    sPhase2RetryCount, kPhase2MaxRetries,
+                    phase2curW, phase2monW);
+                return false;
+            }
+        }
+        sPendingStrip     = false;
+        sPhase2RetryCount = 0;
+        Log("EnsureManaged: phase 2 (post-async pre-resize) hwnd=%p", h);
+        return FinishManageStripAndFill(h, sPendingMonitorRect);
+    }
 
     HWND hwnd = GetGw2Window(swapChain, aPid);
     Log("EnsureManaged: hwnd=%p pid=%lu", hwnd, aPid);
@@ -797,18 +989,24 @@ bool EnsureManaged(void* swapChain, DWORD aPid)
     Log("EnsureManaged: step=MonitorRectFor done mr=%ld,%ld,%ld,%ld",
         mr.left, mr.top, mr.right, mr.bottom);
 
-    // PRE-RESIZE GUARD.
+    // PRE-RESIZE GUARD (narrow-start case).
     //
     // GW2 saves its last window placement on exit. If a previous session
-    // ended at char-select, the saved placement is the inflated 16:9 rect
+    // ended at char-select, the saved placement is the narrow 16:9 rect
     // (~2582x1496). When we strip styles below, SetWindowLongPtrW
     // synchronously dispatches WM_STYLECHANGED to GW2's WndProc; from a
     // narrow starting state, GW2's handler has been observed to hang
-    // (probably swap-chain rebuild).
+    // (probably swap-chain rebuild). Pre-grow to the monitor rect first,
+    // with SWP_NOSENDCHANGING so GW2's WndProc never sees the WPC.
     //
-    // CRITICAL: this must run BEFORE SetWindowLongPtr, not after -- if the
-    // strip hangs, we never reach code below it. Earlier versions placed
-    // the guard after the strip and were effectively no-ops.
+    // We only fire this for narrow starts. If the saved placement is
+    // monitor-wide-or-larger (the post-anti-fixup poison case), the
+    // pre-resize itself hangs from that state -- attempting it here makes
+    // things worse, not better. The poison case is prevented at the source
+    // by the WM_CLOSE handler in our subclass, which restores original
+    // placement before GW2's quit-time save runs.
+    //
+    // CRITICAL: this must run BEFORE SetWindowLongPtr, not after.
     {
         const LONG curW = cur.right - cur.left;
         const LONG monW = mr.right - mr.left;
@@ -819,73 +1017,45 @@ bool EnsureManaged(void* swapChain, DWORD aPid)
         // (=2752). Catches every ultrawide, no-op for 16:9 monitors.
         if (curW < (monW * 4 / 5))
         {
-            Log("EnsureManaged: pre-resize from narrow start (curW=%ld monW=%ld) -- avoid style-strip hang",
+            Log("EnsureManaged: pre-resize from narrow start (curW=%ld monW=%ld) -- POST async, defer strip to next frame",
                 curW, monW);
-            // SWP_NOSENDCHANGING: skip the WM_WINDOWPOSCHANGING dispatch
-            // to GW2's WndProc. GW2's handler is what runs the heavy
-            // (and sometimes hanging) work; with this flag the window
-            // still moves but GW2 never sees the WPC. Empirically the
-            // pre-resize was hanging ~50% of the time without this --
-            // the flag should make it deterministic.
+            // Post the resize to the window's input queue (ASYNCWINDOWPOS)
+            // and skip the WM_WINDOWPOSCHANGING dispatch (NOSENDCHANGING).
+            // The synchronous SetWindowLongPtr(style strip) that would
+            // otherwise come next has been observed to deadlock against
+            // GW2's renderer when on the same call stack as a sync
+            // pre-resize -- the strip's WM_STYLECHANGED dispatch lands
+            // while GW2's WndProc is mid-WM_SIZE handler. Decouple by
+            // returning here; on the NEXT OnRender frame the window
+            // thread has pumped the resize and the strip runs cleanly.
             SetWindowPos(hwnd, nullptr, mr.left, mr.top, monW, monH,
-                         SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSENDCHANGING);
-            Log("EnsureManaged: pre-resize done");
+                         SWP_NOACTIVATE | SWP_NOZORDER |
+                         SWP_NOSENDCHANGING | SWP_ASYNCWINDOWPOS);
+            sPendingMonitorRect = mr;
+            sPendingStrip       = true;
+            sPhase2RetryCount   = 0;
+            Log("EnsureManaged: pre-resize posted; sPendingStrip=true, returning false to defer");
+            return false;
         }
     }
 
-    // NOW strip standard window chrome, add WS_POPUP for borderless.
-    LONG_PTR newStyle = (sOrigStyle & ~(WS_OVERLAPPEDWINDOW)) | WS_POPUP;
-    Log("EnsureManaged: step=SetWindowLongPtr(style) begin newStyle=0x%llx",
-        (unsigned long long)newStyle);
-    SetWindowLongPtrW(hwnd, GWL_STYLE, newStyle);
-    Log("EnsureManaged: step=SetWindowLongPtr(style) done");
-
-    Log("EnsureManaged: step=ApplyDwmTweaks begin");
-    ApplyDwmTweaks(hwnd);
-    Log("EnsureManaged: step=ApplyDwmTweaks done");
-
-    Log("EnsureManaged: stripped style 0x%llx -> 0x%llx, mr=%ld,%ld,%ld,%ld",
-        (unsigned long long)sOrigStyle, (unsigned long long)newStyle,
-        mr.left, mr.top, mr.right, mr.bottom);
-
-    // Install the height-clamp-defeat subclass BEFORE the first resize so
-    // the WM_WINDOWPOSCHANGING that resize generates flows through our
-    // post-patcher. The subclass keys off the window's current style
-    // (WS_POPUP, no WS_CAPTION), already true after the strip above, so it
-    // arms itself the moment it's installed.
-    InstallGw2Subclass(hwnd);
-
-    // Conservative: no z-order change here. Topmost claim (to hide taskbar)
-    // is a separate, delayed operation -- early HWND_TOPMOST during GW2
-    // startup has been observed to hang the renderer.
-    Log("EnsureManaged: SetWindowPos manage-fill x=%ld y=%ld w=%ld h=%ld",
-        mr.left, mr.top, mr.right - mr.left, mr.bottom - mr.top);
-    sLastTargetRect = mr;
-    sLastTargetSet  = true;
-    Resize(hwnd,
-           mr.left, mr.top, mr.right - mr.left, mr.bottom - mr.top,
-           nullptr,
-           SWP_FRAMECHANGED);
-    {
-        RECT after{};
-        GetWindowRect(hwnd, &after);
-        Log("EnsureManaged: post-resize GetWindowRect = %ld,%ld,%ld,%ld (%ldx%ld)",
-            after.left, after.top, after.right, after.bottom,
-            after.right - after.left, after.bottom - after.top);
-    }
-
-    // Hide the taskbar for the entire duration of managed mode -- both the
-    // monitor-fill state AND the 16:9-centered fix state should feel like
-    // proper borderless fullscreen, with no Windows chrome anywhere.
-    HideTaskbar();
-
-    sManaged = true;
-    sLastSkipReason[0] = 0;
-    return true;
+    // No pre-resize was needed (already wide). Continue inline.
+    return FinishManageStripAndFill(hwnd, mr);
 }
 
-void ExitManaged()
+void ExitManaged(bool sync)
 {
+    // Always clear any pending phase-2 strip on exit. We could be partway
+    // through deferred manage (phase 1 ran, phase 2 hasn't yet) when the
+    // user disables the addon or WM_CLOSE arrives -- in which case
+    // sManaged is still false but sPendingStrip is true.
+    if (sPendingStrip)
+    {
+        Log("ExitManaged: clearing pending strip (deferred manage was in flight)");
+        sPendingStrip     = false;
+        sPhase2RetryCount = 0;
+    }
+
     if (!sManaged) return;
     ScopedDpi dpi;
     // Always restore taskbar visibility on exit, even if RestoreWindow
@@ -901,13 +1071,17 @@ void ExitManaged()
 
         SetWindowLongPtrW(hwnd, GWL_STYLE,   sOrigStyle);
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, sOrigExStyle);
-        // Resize back to the original placement asynchronously -- using
-        // SetWindowPlacement here can deadlock the message pump.
+        // Default path uses SWP_ASYNCWINDOWPOS -- safe when called from
+        // off-window-thread contexts (Nexus reload) where sync would risk
+        // a message-pump deadlock. WM_CLOSE path passes sync=true: we're
+        // already on the window thread there, AND the resize MUST land
+        // before we chain to GW2's WndProc (which goes on to save
+        // placement). An async post would not be processed in time.
         const RECT& r = sOrigPlacement.rcNormalPosition;
+        UINT flags = SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOACTIVATE;
+        if (!sync) flags |= SWP_ASYNCWINDOWPOS;
         SetWindowPos(hwnd, nullptr, r.left, r.top,
-                     r.right - r.left, r.bottom - r.top,
-                     SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOACTIVATE |
-                     SWP_ASYNCWINDOWPOS);
+                     r.right - r.left, r.bottom - r.top, flags);
     }
     sManaged       = false;
     sFixActive     = false;
@@ -1143,5 +1317,15 @@ bool TryResizeManagedWindow(void* swapChain, DWORD aPid,
     sLastSetWindowPosErr = GetLastError();
     return sLastSetWindowPosOk == TRUE;
 }
+
+void SetSuppressWmSize(bool v)
+{
+    sSuppressWmSize = v;
+    Log("SetSuppressWmSize: %s", v ? "ON" : "off");
+}
+
+bool GetSuppressWmSize() { return sSuppressWmSize; }
+
+bool IsShuttingDown() { return sShuttingDown; }
 
 } // namespace ultrawide_fix

@@ -28,6 +28,7 @@ const char* StateName(GameState s)
         case GameState::CharacterSelect:   return "CharacterSelect";
         case GameState::CharacterCreation: return "CharacterCreation";
         case GameState::Cutscene:          return "Cutscene";
+        case GameState::LoadingScreen:     return "LoadingScreen";
     }
     return "?";
 }
@@ -60,7 +61,9 @@ const char* MapTypeName(Mumble::EMapType t)
     return "?";
 }
 
-GameState ClassifyState(const Mumble::Data* m, ULONGLONG msSinceTickChange)
+GameState ClassifyState(const Mumble::Data* m,
+                        ULONGLONG msSinceTickChange,
+                        GameState prevState)
 {
     if (!m) return GameState::Unknown;
 
@@ -71,13 +74,42 @@ GameState ClassifyState(const Mumble::Data* m, ULONGLONG msSinceTickChange)
     if (m->UITick == 0)
         return GameState::CharacterSelect;
 
-    // Post-login character select: MumbleLink data is left STALE at the last
-    // in-world snapshot. The only reliable signal is that UITick stops
-    // advancing (GW2 only ticks the UI/positional layer while a character is
-    // actually in the world). If UITick hasn't changed in kTickFrozenThresholdMs,
-    // we're at character select / loading screen / similar.
+    // Post-login frozen-UITick branch: this state covers BOTH real
+    // char-select (after logout) AND loading screens. We distinguish via
+    // the camera-vs-avatar distance:
+    //
+    //   - During a loading screen, GW2 has prepositioned the camera at
+    //     the destination while AvatarPosition is still frozen at the
+    //     source. The two vectors are far apart (hundreds of continent
+    //     units in our portal/teleport tests).
+    //   - At real char-select (logout), MumbleLink stays frozen on the
+    //     last in-world snapshot, where the camera was hugging the avatar.
+    //     Distance stays ~5 units.
+    //   - At cinematic cutscenes, distance is variable -- close-up shots
+    //     are small (~17), but a panoramic shot mid-cutscene could spike
+    //     past the threshold. To avoid flicker when that happens, the
+    //     "settled-frozen" states below are STICKY: once we're in
+    //     CharacterSelect / Cutscene / CharacterCreation, we don't
+    //     re-evaluate the distance, we stay put until UITick resumes.
+    //     The distance check only fires when transitioning INTO a
+    //     frozen state from Gameplay / Unknown / LoadingScreen.
     if (msSinceTickChange > kTickFrozenThresholdMs)
+    {
+        if (prevState == GameState::CharacterSelect   ||
+            prevState == GameState::Cutscene          ||
+            prevState == GameState::CharacterCreation)
+        {
+            return prevState;
+        }
+
+        const float dx = m->CameraPosition.X - m->AvatarPosition.X;
+        const float dy = m->CameraPosition.Y - m->AvatarPosition.Y;
+        const float dz = m->CameraPosition.Z - m->AvatarPosition.Z;
+        const float distSq = dx*dx + dy*dy + dz*dz;
+        if (distSq > kLoadingCamDistanceSqThreshold)
+            return GameState::LoadingScreen;
         return GameState::CharacterSelect;
+    }
 
     // From here on, UITick is live → GW2 is actively running a world frame.
 

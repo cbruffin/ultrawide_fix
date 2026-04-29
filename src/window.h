@@ -60,7 +60,12 @@ bool IsExclusiveFullscreen(void* swapChain);
 // to fill its monitor. Idempotent. Only succeeds if WindowMode == Windowed.
 // Once managed, the addon owns window placement until ExitManaged() is called.
 bool EnsureManaged(void* swapChain, DWORD aPid);
-void ExitManaged();
+// Restore original style + placement, remove subclass, mark unmanaged.
+// `sync` controls the restore-resize: false (default) uses
+// SWP_ASYNCWINDOWPOS (safe from off-window-thread call sites like Nexus
+// reload); true does a synchronous resize, required from the WM_CLOSE
+// path so the restore completes before GW2 saves placement on quit.
+void ExitManaged(bool sync = false);
 bool IsManaged();
 
 // Re-apply our managed style + DWM tweaks if GW2 has re-added a border.
@@ -114,5 +119,16 @@ void QueryMonitorSizes(void* swapChain, DWORD aPid, MonitorSizes& out);
 // actually accept.
 bool TryResizeManagedWindow(void* swapChain, DWORD aPid,
                             LONG x, LONG y, LONG w, LONG h);
+
+// TEST: toggle WM_SIZE suppression in the subclass. When true, WM_SIZE
+// messages never reach GW2's WndProc. Used to determine whether GW2's UI
+// reset (minimap clamp on resize) is event-driven or poll-driven.
+void SetSuppressWmSize(bool v);
+bool GetSuppressWmSize();
+
+// True after the WM_CLOSE handler has restored original style/placement
+// for shutdown. Used to gate auto-manage in the OnRender state machine
+// so we don't re-manage the window during GW2's quit sequence.
+bool IsShuttingDown();
 
 } // namespace ultrawide_fix
