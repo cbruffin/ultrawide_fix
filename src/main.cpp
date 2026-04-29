@@ -765,8 +765,11 @@ extern "C" __declspec(dllexport) AddonDefinition* GetAddonDef()
     gAddonDef.Load        = OnAddonLoad;
     gAddonDef.Unload      = OnAddonUnload;
     gAddonDef.Flags       = EAddonFlags_None;
-    gAddonDef.Provider    = EUpdateProvider_None;
-    gAddonDef.UpdateLink  = nullptr;
+    // Auto-update via Nexus: GitHub Releases. Nexus polls the repo's
+    // /releases for new tags; when a higher AddonVersion is available,
+    // it prompts the user. The release asset must be the .dll filename.
+    gAddonDef.Provider    = EUpdateProvider_GitHub;
+    gAddonDef.UpdateLink  = "https://github.com/cbruffin/ultrawide_fix";
     return &gAddonDef;
 }
 
