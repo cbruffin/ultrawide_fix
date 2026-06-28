@@ -1,4 +1,5 @@
 #include "state.h"
+#include "rtapi/RTAPI.h"
 
 namespace ultrawide_fix {
 
@@ -120,6 +121,19 @@ GameState ClassifyState(const Mumble::Data* m,
         return GameState::Cutscene;
 
     return GameState::Gameplay;
+}
+
+GameState MapRtapiState(unsigned gameState)
+{
+    switch (gameState)
+    {
+        case GS_Gameplay:           return GameState::Gameplay;
+        case GS_LoadingScreen:      return GameState::LoadingScreen;
+        case GS_Cinematic:          return GameState::Cutscene;
+        case GS_CharacterSelection: return GameState::CharacterSelect;
+        case GS_CharacterCreation:  return GameState::CharacterCreation;
+        default:                    return GameState::Unknown;
+    }
 }
 
 } // namespace ultrawide_fix

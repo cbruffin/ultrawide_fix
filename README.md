@@ -30,6 +30,12 @@ works without you doing anything.
   Properties → Launch Options). Fullscreen Windowed will *not* work — the
   swap chain doesn't rebuild on resize in that mode.
 - Windows 10 or 11.
+- **Recommended:** the [RealTime API (RTAPI)](https://raidcore.gg/gw2/addons)
+  Nexus addon. When installed, the fix reads RTAPI's authoritative game state
+  to reliably avoid pillarboxing during loading screens (asura gates, portals,
+  story-instance entries, NPC teleports). Without it, the fix falls back to a
+  camera-based heuristic that only catches world-map waypoint teleports, so
+  other loading screens may briefly letterbox.
 
 ## Install
 

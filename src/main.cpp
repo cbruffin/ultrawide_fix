@@ -7,6 +7,7 @@
 #include "imgui/imgui.h"
 #include "nexus/Nexus.h"
 #include "mumble/Mumble.h"
+#include "rtapi/RTAPI.h"
 
 #include "state.h"
 #include "window.h"
@@ -17,6 +18,7 @@ namespace {
 
 using ultrawide_fix::ClassifyState;
 using ultrawide_fix::GameState;
+using ultrawide_fix::MapRtapiState;
 using ultrawide_fix::MapTypeName;
 using ultrawide_fix::StateName;
 
@@ -25,6 +27,8 @@ AddonAPI*            gApi        = nullptr;
 AddonDefinition      gAddonDef{};
 const Mumble::Data*  gMumble     = nullptr;
 unsigned long long   gMumbleFetchAttempts = 0;
+const RealTimeData*  gRtapi      = nullptr;
+unsigned long long   gRtapiFetchAttempts = 0;
 unsigned long long   gFrameCount          = 0;
 
 // Tick-rate sampling so we can tell whether MumbleLink is live or frozen.
@@ -37,6 +41,7 @@ ULONGLONG            gLastTickChangeMs = 0;
 constexpr signed int  kAddonSignature = -2025041901;
 constexpr const char* kLogChannel     = "UltrawideFix";
 constexpr const char* kMumbleLinkId   = "DL_MUMBLE_LINK";
+constexpr const char* kRtapiId        = DL_RTAPI;  // "RTAPI"
 
 struct Transition
 {
@@ -84,6 +89,21 @@ void EnsureMumblePtr()
                       "MumbleLink resolved at %p (after %llu attempts).",
                       static_cast<const void*>(gMumble),
                       gMumbleFetchAttempts);
+        gApi->Log(ELogLevel_INFO, kLogChannel, buf);
+    }
+}
+
+void EnsureRtapiPtr()
+{
+    if (gRtapi || !gApi) return;
+    ++gRtapiFetchAttempts;
+    gRtapi = static_cast<const RealTimeData*>(gApi->GetResource(kRtapiId));
+    if (gRtapi)
+    {
+        char buf[96];
+        std::snprintf(buf, sizeof(buf),
+                      "RTAPI resolved at %p (after %llu attempts).",
+                      static_cast<const void*>(gRtapi), gRtapiFetchAttempts);
         gApi->Log(ELogLevel_INFO, kLogChannel, buf);
     }
 }
@@ -472,6 +492,7 @@ void OnRender()
 {
     ++gFrameCount;
     EnsureMumblePtr();
+    EnsureRtapiPtr();
     SampleTickRate();
 
     // Take ownership of the GW2 window: strip the border, switch to WS_POPUP,
@@ -529,7 +550,27 @@ void OnRender()
         const ULONGLONG msSinceTickChange =
             (gLastTickChangeMs > 0) ? (nowMs - gLastTickChangeMs) : 0ULL;
 
-        GameState now = ClassifyState(gMumble, msSinceTickChange, gLastState);
+        // RTAPI-preferred: when the RTAPI datalink is loaded and fresh
+        // (GameBuild != 0), its EGameState is authoritative and live even
+        // while MumbleLink's UITick is frozen — including a real LoadingScreen
+        // state our camera heuristic cannot detect. Fall back to the MumbleLink
+        // heuristic when RTAPI is absent or hot-unloaded.
+        GameState now;
+        const bool rtapiLive = (gRtapi && gRtapi->GameBuild != 0);
+        if (rtapiLive)
+            now = MapRtapiState(gRtapi->GameState);
+        else
+            now = ClassifyState(gMumble, msSinceTickChange, gLastState);
+
+        static int sLastSource = -1;  // 0 = heuristic, 1 = RTAPI
+        const int  src = rtapiLive ? 1 : 0;
+        if (src != sLastSource)
+        {
+            ultrawide_fix::Log("Classification source: %s",
+                               rtapiLive ? "RTAPI (authoritative)"
+                                         : "MumbleLink heuristic (fallback)");
+            sLastSource = src;
+        }
 
         if (now != gLastState)
         {
@@ -750,6 +791,7 @@ void OnAddonUnload()
     }
     gApi    = nullptr;
     gMumble = nullptr;
+    gRtapi  = nullptr;
 }
 
 } // namespace

@@ -57,6 +57,12 @@ GameState ClassifyState(const Mumble::Data* mumble,
                         ULONGLONG msSinceTickChange,
                         GameState prevState);
 
+// Maps RTAPI's EGameState (RealTimeData.GameState, a uint32_t read from the
+// "RTAPI" datalink) to our GameState. Takes a plain unsigned so this header
+// need not include RTAPI.h. Returns GameState::Unknown for unrecognized
+// values (the RTAPI enum is a closed 5-value set, so that is not expected).
+GameState MapRtapiState(unsigned gameState);
+
 bool IsCutsceneMapId(unsigned mapId);
 
 } // namespace ultrawide_fix
