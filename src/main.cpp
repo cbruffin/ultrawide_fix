@@ -801,7 +801,7 @@ extern "C" __declspec(dllexport) AddonDefinition* GetAddonDef()
     gAddonDef.Signature   = kAddonSignature;
     gAddonDef.APIVersion  = NEXUS_API_VERSION;
     gAddonDef.Name        = "Ultrawide Fix";
-    gAddonDef.Version     = AddonVersion{ 1, 1, 0, 0 };
+    gAddonDef.Version     = AddonVersion{ 1, 2, 0, 0 };
     gAddonDef.Author      = "chris";
     gAddonDef.Description = "Borderless ultrawide for GW2: full-monitor in gameplay, centered 16:9 with black pillars at char-select / character creation / cutscenes (so heads aren't cropped). Hides taskbar and handles alt-tab. Requires -windowed launch flag.";
     gAddonDef.Load        = OnAddonLoad;
