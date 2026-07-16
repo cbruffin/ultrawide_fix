@@ -30,6 +30,7 @@ unsigned long long   gMumbleFetchAttempts = 0;
 const RealTimeData*  gRtapi      = nullptr;
 unsigned long long   gRtapiFetchAttempts = 0;
 unsigned long long   gFrameCount          = 0;
+ULONGLONG            gLoadTickMs          = 0;  // GetTickCount64() at OnAddonLoad
 
 // Tick-rate sampling so we can tell whether MumbleLink is live or frozen.
 unsigned             gPrevUITick    = 0;
@@ -60,6 +61,21 @@ bool        gShowDebugWindow = false;
 bool        gFixEnabled      = true;  // master toggle for the window-resize fix
 bool        gReinforcePending = false; // deferred ReinforceManagedStyle -- runs next frame
 unsigned long long gManagedAtFrame = 0; // frame# when EnsureManaged last succeeded (0 = never)
+
+// RTAPI reports the GW2 fullscreen world-map (scout dialog, item location
+// preview, etc.) as GS_Cinematic -- identical to a real story cutscene.
+// Applying the 16:9 letterbox on that view is wrong (the map is a fullscreen
+// 2D UI, not a 32:9-stretched cinematic) and CRASHES the game when a focus
+// event hits the resized+overlaid window (three reproductions, 2026-07-16).
+// Discriminator: a Cutscene entered directly from Gameplay with a zoomed-out
+// compass (world-map open) vs. a real cutscene (entered via LoadingScreen, or
+// in-place with normal compass scale ~1.0). Threshold is generous toward
+// treating zoomed views as maps: a mis-skipped real cutscene is cosmetic
+// (loses letterbox for its duration); a mis-applied fix crashes.
+// ponytail: scale-based heuristic; the clean fix would be an RTAPI map-open
+// flag, but the RTAPI enum has no such state (vendor/rtapi/RTAPI.h).
+constexpr float kMapOpenCompassScale = 2.0f;
+bool        gMapOpenCutscene = false;  // suppress fix: current Cutscene is a world-map
 
 void PushTransition(GameState from, GameState to, unsigned mapId)
 {
@@ -491,6 +507,42 @@ void SampleTickRate()
 void OnRender()
 {
     ++gFrameCount;
+
+    // ===== DIAGNOSTIC (ReShade startup-freeze investigation) =====
+    // The freeze is a deadlock at the border-strip (SetWindowLongPtr GWL_STYLE)
+    // in EnsureManaged: stripping forces a swapchain reconfigure that must sync
+    // with the CEF process, which owns the shared swapchain (swapchain_override
+    // addon) and is busy compiling ~427 ReShade effects for the first ~10-15s.
+    // Two diagnostics:
+    //   (1) Cadence log: does the present thread hitch while ReShade compiles?
+    //       If yes, "renderer settled" is a usable gate signal for the real fix
+    //       (so non-ReShade launches don't eat a fixed delay). If present stays
+    //       smooth throughout, we need a different signal.
+    //   (2) 18s manage gate below: if deferring the strip past ReShade's init
+    //       window eliminates the freeze, the race is confirmed as root cause.
+    const ULONGLONG nowFrameMs  = GetTickCount64();
+    const ULONGLONG msSinceLoad = gLoadTickMs ? (nowFrameMs - gLoadTickMs) : 0;
+    {
+        static ULONGLONG sPrevFrameMs  = 0;
+        static ULONGLONG sWindowMaxDt  = 0;
+        static unsigned  sWindowFrames = 0;
+        if (sPrevFrameMs != 0)
+        {
+            const ULONGLONG dt = nowFrameMs - sPrevFrameMs;
+            if (dt > sWindowMaxDt) sWindowMaxDt = dt;
+        }
+        sPrevFrameMs = nowFrameMs;
+        if (++sWindowFrames >= 30 && msSinceLoad < 40000)
+        {
+            ultrawide_fix::Log("Cadence: t=%llums frame=%llu maxDt(last30)=%llums",
+                               (unsigned long long)msSinceLoad, gFrameCount,
+                               (unsigned long long)sWindowMaxDt);
+            sWindowFrames = 0;
+            sWindowMaxDt  = 0;
+        }
+    }
+    // ===== END DIAGNOSTIC =====
+
     EnsureMumblePtr();
     EnsureRtapiPtr();
     SampleTickRate();
@@ -499,21 +551,79 @@ void OnRender()
     // fill the monitor. Wait a brief moment after addon load so GW2's renderer
     // is past its very-first-frame init — empirically, manage-on-frame-zero
     // tends to wedge GW2.
-    constexpr unsigned long long kManageGateFrames = 60;
+    // MANAGE GATE: strip only once the renderer has SETTLED -- a short run of
+    // consecutive frames at a healthy cadence -- rather than after a fixed
+    // delay. The startup freeze is a deadlock when the border-strip's swapchain
+    // reconfigure races ReShade's runtime init in the CEF process (which owns
+    // the shared swapchain via the swapchain_override addon). That init shows
+    // up as a ~1.8s present hitch in the first few seconds; once the present
+    // cadence is steady, ReShade's runtime is up and the reconfigure is
+    // serviceable (verified: an 18s-gated strip is clean). Without ReShade the
+    // cadence is steady almost immediately, so this adds ~no startup delay.
+    //
+    // A wall-clock fallback still opens the gate if cadence never settles, so
+    // we can never get stuck permanently unmanaged.
+    constexpr unsigned long long kManageGateFrames = 60;     // hard floor
+    constexpr ULONGLONG          kSteadyDtMs       = 100;    // <=100ms = healthy frame
+    constexpr unsigned           kSteadyRunFrames  = 60;     // ~1s of steady frames
+    constexpr ULONGLONG          kManageGateCapMs  = 25000;  // last-resort fallback
+    static unsigned sSteadyRun = 0;
+    {
+        static ULONGLONG sPrevManageMs = 0;
+        if (sPrevManageMs != 0)
+        {
+            const ULONGLONG dt = nowFrameMs - sPrevManageMs;
+            if (dt <= kSteadyDtMs) ++sSteadyRun; else sSteadyRun = 0;
+        }
+        sPrevManageMs = nowFrameMs;
+    }
+    const bool cadenceSettled = sSteadyRun >= kSteadyRunFrames;
+    const bool capReached     = msSinceLoad >= kManageGateCapMs;
+    const bool gateOpen = gFrameCount >= kManageGateFrames &&
+                          (cadenceSettled || capReached);
+    {
+        static bool sGateLogged = false;
+        if (gateOpen && !sGateLogged)
+        {
+            ultrawide_fix::Log("Manage gate OPEN at t=%llums frame=%llu steadyRun=%u via=%s",
+                               (unsigned long long)msSinceLoad, gFrameCount,
+                               sSteadyRun, capReached ? "CAP" : "cadence-settled");
+            sGateLogged = true;
+        }
+    }
     if (gFixEnabled && gApi && !ultrawide_fix::IsManaged() &&
         !ultrawide_fix::IsShuttingDown() &&
-        gFrameCount >= kManageGateFrames)
+        gateOpen)
     {
         if (ultrawide_fix::EnsureManaged(gApi->SwapChain,
                                          gMumble ? gMumble->Context.ProcessID : 0))
         {
             gApi->Log(ELogLevel_INFO, kLogChannel,
                       "Window managed: border stripped, borderless full-screen.");
-            // Belt and suspenders: GW2 may re-assert WS_CAPTION immediately
-            // in response to our style strip. Queue a reinforce for next frame.
-            gReinforcePending = true;
-            gManagedAtFrame = gFrameCount;
         }
+    }
+
+    // Rising-edge stamp of gManagedAtFrame. The style strip is now posted to
+    // GW2's message pump and completes OUTSIDE the EnsureManaged call that
+    // initiated it (that call returns false), so EnsureManaged's return value
+    // no longer marks the frame management landed. Detect IsManaged()'s
+    // false->true transition instead: this is the frame the swap chain
+    // actually resized to monitor-fill, which is what the first-fix settle
+    // window (kFirstFixSettleFrames) must count from. Without this,
+    // gManagedAtFrame stays 0, firstFixWindow is always false, and the first
+    // ApplyPillarboxFix fires before the swap chain settles -> char-select /
+    // first-view squish (head off-screen behind correct black bars).
+    {
+        static bool sPrevManaged = false;
+        const bool nowManaged = ultrawide_fix::IsManaged();
+        if (nowManaged && !sPrevManaged)
+        {
+            gManagedAtFrame   = gFrameCount;
+            // GW2 may re-assert WS_CAPTION right after the strip; reinforce
+            // next frame.
+            gReinforcePending = true;
+        }
+        sPrevManaged = nowManaged;
     }
 
     // ReinforceManagedStyle is queued by transitions / Apply / Restore but
@@ -650,6 +760,19 @@ void OnRender()
             }
             ultrawide_fix::Log("  desc:      %s", descBuf[0] ? descBuf : "(empty)");
 
+            // Is this Cutscene actually the fullscreen world-map opening?
+            // Only a map-open enters Cutscene straight from Gameplay with a
+            // zoomed compass; real cutscenes come via LoadingScreen or keep a
+            // ~1.0 compass scale. Computed here (while gLastState is still the
+            // PREVIOUS state) and latched for the duration of the Cutscene.
+            gMapOpenCutscene = (now == GameState::Cutscene &&
+                                gLastState == GameState::Gameplay &&
+                                dctx.Compass.Scale >= kMapOpenCompassScale);
+            if (gMapOpenCutscene)
+                ultrawide_fix::Log("Map-open cutscene detected (compass scale "
+                                   "%.3f >= %.3f) -- suppressing 16:9 fix",
+                                   dctx.Compass.Scale, kMapOpenCompassScale);
+
             gLastState = now;
             // GW2 re-asserts WS_CAPTION on world-entry / world-exit. Strip
             // it once per transition (bounded calls, no tight loop).
@@ -668,7 +791,8 @@ void OnRender()
         // by the camera-vs-avatar distance signal in ClassifyState.
         const bool needsFix = (now != GameState::Gameplay &&
                                now != GameState::Unknown &&
-                               now != GameState::LoadingScreen);
+                               now != GameState::LoadingScreen &&
+                               !gMapOpenCutscene);
 
         // Settle delay: on first launch, EnsureManaged transitions the
         // window from GW2's startup size -> 5120x1440 monitor-fill. If we
@@ -738,6 +862,7 @@ void OnDebugKeybind(const char* /*aIdentifier*/)
 void OnAddonLoad(AddonAPI* aApi)
 {
     gApi = aApi;
+    gLoadTickMs = GetTickCount64();
 
     // Log next to the DLL itself (typically <GW2>/addons/), so the path
     // works on any user's machine. Falls back to a no-op logger if the
@@ -801,7 +926,7 @@ extern "C" __declspec(dllexport) AddonDefinition* GetAddonDef()
     gAddonDef.Signature   = kAddonSignature;
     gAddonDef.APIVersion  = NEXUS_API_VERSION;
     gAddonDef.Name        = "Ultrawide Fix";
-    gAddonDef.Version     = AddonVersion{ 1, 2, 0, 0 };
+    gAddonDef.Version     = AddonVersion{ 1, 3, 0, 0 };
     gAddonDef.Author      = "chris";
     gAddonDef.Description = "Borderless ultrawide for GW2: full-monitor in gameplay, centered 16:9 with black pillars at char-select / character creation / cutscenes (so heads aren't cropped). Hides taskbar and handles alt-tab. Requires -windowed launch flag.";
     gAddonDef.Load        = OnAddonLoad;

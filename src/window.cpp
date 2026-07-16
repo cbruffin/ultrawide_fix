@@ -86,6 +86,19 @@ RECT     sPendingMonitorRect = {0,0,0,0};   // captured in phase 1, used in phas
 unsigned sPhase2RetryCount   = 0;           // budget guard so we don't spin forever
 constexpr unsigned kPhase2MaxRetries = 30;  // ~0.5s at 60fps before we give up and reset
 
+// OFF-PRESENT STRIP DISPATCH.
+//
+// OnRender runs INSIDE GW2's Present call, where ReShade holds its runtime
+// mutex. Our style strip (SetWindowLongPtr(GWL_STYLE)) synchronously sends
+// WM_STYLECHANGING to the WndProc; ReShade's hooked handler then re-locks the
+// mutex it already holds -> reentrant deadlock (only while ReShade's init
+// overlaps our strip, hence the intermittent ~75% startup hang). Fix: post a
+// private message and run the strip from GW2's message pump (DispatchMessage),
+// which executes BETWEEN frames -- outside Present, so ReShade's mutex is not
+// held. Correct by construction, not by timing. See Gw2WndProcHook handler.
+constexpr UINT kMsgDoStrip = WM_APP + 0x51;
+bool     sStripPosted = false;  // guard: don't re-post while one is in flight
+
 struct EnumCtx
 {
     DWORD pid;
@@ -124,6 +137,10 @@ void SetSkip(const char* msg)
 }
 
 } // namespace
+
+// Defined further down at ultrawide_fix scope; the kMsgDoStrip handler in
+// Gw2WndProcHook (below) calls it before its definition appears.
+static bool FinishManageStripAndFill(HWND hwnd, const RECT& mr);
 
 HWND GetGw2Window(void* swapChain, DWORD aPid)
 {
@@ -387,6 +404,35 @@ LONG GetTrueMonitorHeight(HWND hwnd)
 LRESULT CALLBACK Gw2WndProcHook(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     ++sHookCallCount;
+
+    // OFF-PRESENT STRIP. Posted by EnsureManaged instead of stripping inline
+    // on the OnRender (in-Present) call stack. We're now in the message pump,
+    // between frames -- ReShade does not hold its Present mutex here, so the
+    // synchronous WM_STYLECHANGING that FinishManageStripAndFill triggers
+    // cannot reenter-deadlock it. Runs before the style-gate below because at
+    // strip time the window is still unmanaged (would otherwise chain out).
+    if (msg == kMsgDoStrip)
+    {
+        // Honor cancellation: ExitManaged clears sStripPosted if the addon was
+        // disabled/closed between post and dispatch.
+        if (!sStripPosted)
+        {
+            Log("kMsgDoStrip: canceled before dispatch, ignoring");
+            return 0;
+        }
+        sStripPosted = false;
+        if (!sManaged && !sShuttingDown && IsWindow(hwnd))
+        {
+            Log("kMsgDoStrip: running deferred strip from message pump (off-Present)");
+            FinishManageStripAndFill(hwnd, sPendingMonitorRect);
+        }
+        else
+        {
+            Log("kMsgDoStrip: skipped (sManaged=%d sShuttingDown=%d)",
+                sManaged ? 1 : 0, sShuttingDown ? 1 : 0);
+        }
+        return 0;
+    }
 
     LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
     bool managedStyle = (style & WS_POPUP) && !(style & WS_CAPTION);
@@ -873,6 +919,7 @@ bool EnsureManaged(void* swapChain, DWORD aPid)
             sPendingStrip     = false;
             sPhase2RetryCount = 0;
         }
+        sStripPosted = false;  // cancel any off-Present strip still queued
         SetSkip("manage: shutdown latched");
         return false;
     }
@@ -1039,8 +1086,31 @@ bool EnsureManaged(void* swapChain, DWORD aPid)
         }
     }
 
-    // No pre-resize was needed (already wide). Continue inline.
-    return FinishManageStripAndFill(hwnd, mr);
+    // No pre-resize was needed (already wide). The strip itself must NOT run
+    // here: this call stack is inside GW2's Present (OnRender), where ReShade
+    // holds its runtime mutex and the strip's synchronous WM_STYLECHANGING
+    // reenter-deadlocks it (~75% startup hang with ReShade). Install our
+    // subclass first (swapping GWLP_WNDPROC sends no messages), then post the
+    // strip to the window's own message pump so FinishManageStripAndFill runs
+    // between frames, off the Present stack. Idempotent: re-entered every
+    // OnRender frame until the posted message lands and sets sManaged.
+    sPendingMonitorRect = mr;
+    InstallGw2Subclass(hwnd);
+    if (!sStripPosted)
+    {
+        if (PostMessageW(hwnd, kMsgDoStrip, 0, 0))
+        {
+            sStripPosted = true;
+            Log("EnsureManaged: strip posted to pump (off-Present); deferring");
+        }
+        else
+        {
+            Log("EnsureManaged: PostMessage(kMsgDoStrip) FAILED err=%lu -- "
+                "falling back to inline strip", GetLastError());
+            return FinishManageStripAndFill(hwnd, mr);
+        }
+    }
+    return false;  // not managed yet; strip runs in the pump
 }
 
 void ExitManaged(bool sync)
@@ -1054,6 +1124,14 @@ void ExitManaged(bool sync)
         Log("ExitManaged: clearing pending strip (deferred manage was in flight)");
         sPendingStrip     = false;
         sPhase2RetryCount = 0;
+    }
+    // Cancel any strip posted to the pump but not yet dispatched. The queued
+    // kMsgDoStrip may still arrive; clearing the intent flag makes its handler
+    // a no-op so we don't strip after an exit/disable.
+    if (sStripPosted)
+    {
+        Log("ExitManaged: canceling posted strip (kMsgDoStrip in flight)");
+        sStripPosted = false;
     }
 
     if (!sManaged) return;
