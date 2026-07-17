@@ -62,20 +62,22 @@ bool        gFixEnabled      = true;  // master toggle for the window-resize fix
 bool        gReinforcePending = false; // deferred ReinforceManagedStyle -- runs next frame
 unsigned long long gManagedAtFrame = 0; // frame# when EnsureManaged last succeeded (0 = never)
 
-// RTAPI reports the GW2 fullscreen world-map (scout dialog, item location
-// preview, etc.) as GS_Cinematic -- identical to a real story cutscene.
-// Applying the 16:9 letterbox on that view is wrong (the map is a fullscreen
-// 2D UI, not a 32:9-stretched cinematic) and CRASHES the game when a focus
-// event hits the resized+overlaid window (three reproductions, 2026-07-16).
-// Discriminator: a Cutscene entered directly from Gameplay with a zoomed-out
-// compass (world-map open) vs. a real cutscene (entered via LoadingScreen, or
-// in-place with normal compass scale ~1.0). Threshold is generous toward
-// treating zoomed views as maps: a mis-skipped real cutscene is cosmetic
-// (loses letterbox for its duration); a mis-applied fix crashes.
-// ponytail: scale-based heuristic; the clean fix would be an RTAPI map-open
-// flag, but the RTAPI enum has no such state (vendor/rtapi/RTAPI.h).
-constexpr float kMapOpenCompassScale = 2.0f;
-bool        gMapOpenCutscene = false;  // suppress fix: current Cutscene is a world-map
+// RTAPI reports several live, in-world GW2 views as GS_Cinematic -- the
+// fullscreen world-map, scout dialogues, NPC conversations, in-world
+// cinematics -- identical to a real story cutscene. Letterboxing any of these
+// CRASHES the game: GW2's own integrity check self-aborts (int3 /
+// STATUS_BREAKPOINT inside Gw2-64.exe) when it sees our resized+restyled
+// window, typically on the next focus event. Confirmed via Crash.dmp analysis
+// 2026-07-16 (map-open + two scout-dialogue reproductions).
+//
+// Reliable discriminator: how the Cutscene was ENTERED. Real story cutscenes
+// always load a scene first, so they arrive via LoadingScreen -> Cutscene and
+// are safe to letterbox. Every in-world "cinematic" (map, scout, NPC talk) is
+// entered live via Gameplay -> Cutscene with no load. So: suppress the fix for
+// ANY Cutscene reached directly from Gameplay. (The earlier compass-scale>=2.0
+// map-open heuristic was too narrow -- scout dialogues run at scale ~1.0 and
+// slipped through, hence the crashes.)
+bool        gInWorldCutscene = false;  // suppress fix: Cutscene entered live from Gameplay
 
 void PushTransition(GameState from, GameState to, unsigned mapId)
 {
@@ -760,18 +762,19 @@ void OnRender()
             }
             ultrawide_fix::Log("  desc:      %s", descBuf[0] ? descBuf : "(empty)");
 
-            // Is this Cutscene actually the fullscreen world-map opening?
-            // Only a map-open enters Cutscene straight from Gameplay with a
-            // zoomed compass; real cutscenes come via LoadingScreen or keep a
-            // ~1.0 compass scale. Computed here (while gLastState is still the
+            // Was this Cutscene entered live from Gameplay (world-map, scout
+            // dialogue, NPC talk, in-world cinematic) rather than loaded as a
+            // real story cutscene (which arrives via LoadingScreen)? If so the
+            // 16:9 fix must NOT apply -- resizing the window in this state makes
+            // GW2 self-abort. Computed here (while gLastState is still the
             // PREVIOUS state) and latched for the duration of the Cutscene.
-            gMapOpenCutscene = (now == GameState::Cutscene &&
-                                gLastState == GameState::Gameplay &&
-                                dctx.Compass.Scale >= kMapOpenCompassScale);
-            if (gMapOpenCutscene)
-                ultrawide_fix::Log("Map-open cutscene detected (compass scale "
-                                   "%.3f >= %.3f) -- suppressing 16:9 fix",
-                                   dctx.Compass.Scale, kMapOpenCompassScale);
+            gInWorldCutscene = (now == GameState::Cutscene &&
+                                gLastState == GameState::Gameplay);
+            if (gInWorldCutscene)
+                ultrawide_fix::Log("In-world cutscene detected (Gameplay->Cutscene, "
+                                   "compass scale %.3f) -- suppressing 16:9 fix "
+                                   "(GW2 self-aborts on resize in this state)",
+                                   dctx.Compass.Scale);
 
             gLastState = now;
             // GW2 re-asserts WS_CAPTION on world-entry / world-exit. Strip
@@ -792,7 +795,7 @@ void OnRender()
         const bool needsFix = (now != GameState::Gameplay &&
                                now != GameState::Unknown &&
                                now != GameState::LoadingScreen &&
-                               !gMapOpenCutscene);
+                               !gInWorldCutscene);
 
         // Settle delay: on first launch, EnsureManaged transitions the
         // window from GW2's startup size -> 5120x1440 monitor-fill. If we
@@ -926,7 +929,7 @@ extern "C" __declspec(dllexport) AddonDefinition* GetAddonDef()
     gAddonDef.Signature   = kAddonSignature;
     gAddonDef.APIVersion  = NEXUS_API_VERSION;
     gAddonDef.Name        = "Ultrawide Fix";
-    gAddonDef.Version     = AddonVersion{ 1, 3, 0, 0 };
+    gAddonDef.Version     = AddonVersion{ 1, 3, 1, 0 };
     gAddonDef.Author      = "chris";
     gAddonDef.Description = "Borderless ultrawide for GW2: full-monitor in gameplay, centered 16:9 with black pillars at char-select / character creation / cutscenes (so heads aren't cropped). Hides taskbar and handles alt-tab. Requires -windowed launch flag.";
     gAddonDef.Load        = OnAddonLoad;
